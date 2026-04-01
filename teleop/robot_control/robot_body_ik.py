@@ -390,15 +390,20 @@ class G1_29_BodyIK:
         head_mat,
         current_h,
         current_rpy,
+        q_start=None,
     ):
         targets = {
-                    "head":  (head_mat[:3, 3], head_mat[:3, :3]), 
+                    "head":  (head_mat[:3, 3], head_mat[:3, :3]),
                     "left":  (left_wrist[:3, 3],  left_wrist[:3, :3]),
                     "right": (right_wrist[:3, 3], right_wrist[:3, :3]),
                   }
-        
-        q_pin_init = self.multi_ik.assemble_q(joint_pos, base_xyz, base_quat_wxyz)
-        
+
+        # Warm start: 如果提供了q_start，使用它；否则用当前机器人状态
+        if q_start is None:
+            q_pin_init = self.multi_ik.assemble_q(joint_pos, base_xyz, base_quat_wxyz)
+        else:
+            q_pin_init = q_start
+
         # lower body ik
         qpos_new, h_new, rpy_new = self.multi_ik.solve(
                         q_pin_init,
@@ -406,8 +411,8 @@ class G1_29_BodyIK:
                         substeps=5,
                         h0=current_h, rpy0=current_rpy,
                     )
-        
-        return h_new, rpy_new
+
+        return h_new, rpy_new, qpos_new
     
 
     def solve_whole_body_ik(self, left_wrist, right_wrist, current_lr_arm_q, current_lr_arm_dq, observation, extra_hist, is_teleop=True):

@@ -1,0 +1,31 @@
+left:
+  thumb:
+    low: 180   # angle (deg) for value 0: thumb down / toward pinky
+    high: 0    # angle (deg) for value 1000: thumb up
+    tip_x_low: 0.020   # tip_x when thumb out → raw value 0 (THUMB_BEND sends 1000 - this)
+    tip_x_high: 0.028  # tip_x when thumb toward pinky → raw value 1000 (THUMB_BEND sends 0)
+  index:
+    low: 135
+    high: 160
+  middle:
+    low: 110
+    high: 170
+  ring:
+    low: 110
+    high: 170
+  pinky:
+    low: 110
+    high: 170
+right:
+  index:
+    low: 110
+    high: 170
+  middle:
+    low: 110
+    high: 170
+  ring:
+    low: 110
+    high: 170
+  pinky:
+    low: 110
+    high: 170

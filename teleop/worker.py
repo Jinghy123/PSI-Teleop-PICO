@@ -3,6 +3,8 @@ import lzma
 import os
 import pickle
 import queue
+import socket
+import struct
 import sys
 import threading
 import time
@@ -12,9 +14,12 @@ from typing import Any, Dict, Optional, Tuple
 import cv2
 import numpy as np
 import zmq
+import gi
+gi.require_version('Gst', '1.0')
+from gi.repository import Gst, GLib
 
 from utils.logger import logger
-from vr import VuerTeleop
+from vr_pico import VuerTeleop
 from writers import AsyncImageWriter, AsyncWriter
 
 # from turbojpeg import TJPF_BGR, TurboJPEG
@@ -29,47 +34,277 @@ current_dir = os.path.dirname(os.path.abspath(__file__))
 parent_dir = os.path.dirname(current_dir)
 sys.path.append(parent_dir)
 
+# Initialize GStreamer
+Gst.init(None)
 
-class TeleoperatorProcess:
-    def __init__(self, teleop_shm_array, img_shm_name, kill_event, ir_data_queue):
-        self.teleop_shm_array = teleop_shm_array
-        self.kill_event = kill_event
-        self.ir_data_queue = ir_data_queue
 
-        # Connect to the shared memory for images created by the worker
-        self.img_shm = shared_memory.SharedMemory(name=img_shm_name)
-        height, width = 720, 1280  # Match the dimensions expected by teleoperator
-        self.img_array = np.ndarray(
-            (height, width, 3), dtype=np.uint8, buffer=self.img_shm.buf
+class PicoBridge:
+    """Handles RGB streaming to PICO VR headset via GStreamer and TCP."""
+
+    def __init__(self, pico_queue, server_port=12345):
+        self.pico_queue = pico_queue
+        self.server_port = server_port
+        self.client_socket = None
+        self.server_socket = None
+        self.pipeline = None
+        self.appsrc = None
+        self.running = True
+        self.streaming = False
+        self.pipeline_ready = False
+        self.lock = threading.Lock()
+
+        # Strict size check: 1920 * 1080 * 3 = 6,220,800 bytes
+        self.TARGET_WIDTH = 1920
+        self.TARGET_HEIGHT = 1080
+        self.CHANNELS = 3
+        self.EXPECTED_SIZE = self.TARGET_WIDTH * self.TARGET_HEIGHT * self.CHANNELS
+        self.FPS = 30
+
+        logger.info(f"PicoBridge initialized, will listen on port {server_port}")
+
+    def connection_loop(self):
+        """Accepts TCP connections from PICO clients (server mode)."""
+        # Create server socket
+        self.server_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.server_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.server_socket.bind(('0.0.0.0', self.server_port))
+        self.server_socket.listen(1)
+        self.server_socket.settimeout(3.0)  # Timeout for accept
+
+        logger.info(f"PICO RGB streaming server listening on 0.0.0.0:{self.server_port}")
+        logger.info(f"PICO should connect to PC_IP:{self.server_port}")
+
+        while self.running:
+            # If already streaming, just wait
+            if self.streaming:
+                time.sleep(2)
+                continue
+
+            try:
+                logger.info("Waiting for PICO to connect...")
+                try:
+                    client_sock, addr = self.server_socket.accept()
+                    logger.info(f"PICO connected from {addr}! Starting Video Engine...")
+
+                    client_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    self.client_socket = client_sock
+
+                    # Start GStreamer pipeline
+                    self.start_pipeline()
+
+                    # Mark as streaming
+                    with self.lock:
+                        self.streaming = True
+
+                except socket.timeout:
+                    continue
+
+            except Exception as e:
+                logger.warning(f"PICO connection error: {e}")
+                self.reset_connection()
+                time.sleep(1)
+
+    def start_pipeline(self):
+        """Creates and starts GStreamer pipeline for H.264 encoding."""
+        self.stop_pipeline()
+
+        # Added 'interlace-mode=progressive' to force strict layout
+        pipeline_str = (
+            f"appsrc name=mysource is-live=True format=time ! "
+            f"video/x-raw,format=BGR,width={self.TARGET_WIDTH},height={self.TARGET_HEIGHT},"
+            f"framerate={self.FPS}/1,interlace-mode=progressive ! "
+            f"videoconvert ! "
+            f"x264enc tune=zerolatency speed-preset=ultrafast key-int-max=15 ! "
+            f"video/x-h264,profile=baseline ! "
+            f"h264parse config-interval=-1 ! "
+            f"video/x-h264,stream-format=byte-stream,alignment=au ! "
+            f"appsink name=mysink emit-signals=True sync=False"
         )
 
-        # Pass the shared memory name so that VuerTeleop attaches to the same memory
-        self.teleoperator = VuerTeleop("inspire_hand.yml", img_shm_name)
+        try:
+            self.pipeline = Gst.parse_launch(pipeline_str)
+            self.appsrc = self.pipeline.get_by_name("mysource")
+            appsink = self.pipeline.get_by_name("mysink")
+            appsink.connect("new-sample", self.on_encoded_frame)
 
-    def _ir_loop(self):
-        """Thread that processes IR image data and copies it to shared memory."""
-        while not self.kill_event.is_set():
+            self.pipeline.set_state(Gst.State.PLAYING)
+            self.pipeline_ready = True
+            logger.info("GStreamer pipeline started and ready")
+        except Exception as e:
+            logger.error(f"GStreamer Pipeline Error: {e}")
+            self.reset_connection()
+
+    def stop_pipeline(self):
+        """Stop and clean up GStreamer pipeline."""
+        self.pipeline_ready = False
+        if self.pipeline:
+            self.pipeline.set_state(Gst.State.NULL)
+            self.pipeline = None
+        self.appsrc = None
+
+    def reset_connection(self):
+        """Reset connection state when error occurs."""
+        if self.streaming:
+            logger.warning("Connection lost. Resetting...")
+
+        with self.lock:
+            self.streaming = False
+            self.pipeline_ready = False
+
+        if self.client_socket:
             try:
-                raw_ir_data = self.ir_data_queue.get(timeout=0.01)
-                raw_ir_np = np.frombuffer(raw_ir_data, dtype=np.uint8)
-                decoded_frame = cv2.imdecode(raw_ir_np, cv2.IMREAD_COLOR)
-                if decoded_frame is not None:
-                    resized_frame = cv2.resize(
-                        decoded_frame, (1280, 720), interpolation=cv2.INTER_LINEAR
-                    )
-                    np.copyto(self.img_array, resized_frame)
-                else:
-                    logger.warning("Teleoperator: Failed to decode IR frame.")
-            except queue.Empty:
+                self.client_socket.close()
+            except:
                 pass
-            # A small sleep can help reduce CPU usage
-            time.sleep(0.005)
+            self.client_socket = None
+
+        self.stop_pipeline()
+
+    def on_encoded_frame(self, sink):
+        """Callback when H.264 frame is ready - send via TCP to PICO."""
+        if not self.streaming:
+            return Gst.FlowReturn.ERROR
+
+        sample = sink.emit("pull-sample")
+        buf = sample.get_buffer()
+        result, map_info = buf.map(Gst.MapFlags.READ)
+
+        if result:
+            try:
+                data = map_info.data
+                length = len(data)
+                # Use big-endian ('>I') to match original StrictBridge
+                header = struct.pack('>I', length)
+                self.client_socket.sendall(header + data)
+            except (BrokenPipeError, ConnectionResetError, OSError) as e:
+                logger.warning(f"Send error: {e}")
+                self.reset_connection()
+                return Gst.FlowReturn.ERROR
+            except Exception as e:
+                logger.error(f"Unexpected send error: {e}")
+                self.reset_connection()
+                return Gst.FlowReturn.ERROR
+            finally:
+                buf.unmap(map_info)
+
+        return Gst.FlowReturn.OK
+
+    def queue_feeder(self):
+        """Reads RGB frames from queue and pushes to GStreamer pipeline."""
+        logger.info("PICO queue feeder started")
+
+        frame_duration_ns = int(1000000000 / self.FPS)
+        timestamp = 0
+        HALF_WIDTH = self.TARGET_WIDTH // 2
+
+        while self.running:
+            # Wait for pipeline to be ready
+            if not self.streaming or not self.pipeline_ready or self.appsrc is None:
+                time.sleep(0.1)
+                continue
+
+            try:
+                # Blocking wait for RGB frame from main data collection loop
+                rgb_array = self.pico_queue.get(timeout=0.1)
+
+                if rgb_array is None:
+                    continue
+
+                # 1. Resize to Half-Width
+                eye_view = cv2.resize(rgb_array, (HALF_WIDTH, self.TARGET_HEIGHT),
+                                     interpolation=cv2.INTER_LINEAR)
+
+                # 2. Stack Side-by-Side (stereo)
+                stereo_img = np.hstack((eye_view, eye_view))
+
+                # 3. FORCE CONTIGUOUS MEMORY (Crucial Step)
+                # If memory is fragmented, GStreamer reads garbage bytes
+                stereo_img = np.ascontiguousarray(stereo_img)
+
+                # 4. STRICT SIZE CHECK
+                data = stereo_img.tobytes()
+                if len(data) != self.EXPECTED_SIZE:
+                    logger.warning(f"Size Mismatch! Expected {self.EXPECTED_SIZE}, got {len(data)}")
+                    continue
+
+                # 5. Create Buffer using Wrapped Memory (Faster & Safer)
+                buf = Gst.Buffer.new_wrapped(data)
+
+                buf.pts = timestamp
+                buf.duration = frame_duration_ns
+                timestamp += frame_duration_ns
+
+                retval = self.appsrc.emit("push-buffer", buf)
+                if retval != Gst.FlowReturn.OK:
+                    # Don't spam logs, pipeline might be transitioning
+                    pass
+
+            except queue.Empty:
+                continue
+            except Exception as e:
+                logger.error(f"Error in PICO queue feeder: {e}")
+                time.sleep(0.1)
+
+    def run(self):
+        """Main entry point - starts connection and queue feeder threads."""
+        # Start connection manager thread (will start pipeline when PICO connects)
+        connection_thread = threading.Thread(target=self.connection_loop, daemon=True)
+        connection_thread.start()
+
+        # Start queue feeder thread
+        feeder_thread = threading.Thread(target=self.queue_feeder, daemon=True)
+        feeder_thread.start()
+
+        # Run GLib MainLoop in current thread
+        try:
+            loop = GLib.MainLoop()
+            loop.run()
+        except KeyboardInterrupt:
+            logger.info("PicoBridge interrupted")
+        finally:
+            self.shutdown()
+
+    def shutdown(self):
+        """Clean shutdown of pipeline and connections."""
+        logger.info("Shutting down PicoBridge...")
+        self.running = False
+
+        with self.lock:
+            self.streaming = False
+            self.pipeline_ready = False
+
+        self.stop_pipeline()
+
+        if self.client_socket:
+            try:
+                self.client_socket.close()
+            except:
+                pass
+
+        if self.server_socket:
+            try:
+                self.server_socket.close()
+            except:
+                pass
+
+        logger.info("PicoBridge shutdown complete")
+
+
+class TeleoperatorProcess:
+    def __init__(self, teleop_shm_array, kill_event):
+        self.teleop_shm_array = teleop_shm_array
+        self.kill_event = kill_event
+
+        # Pass the shared memory name so that VuerTeleop attaches to the same memory
+        # Note: vr_pico.VuerTeleop doesn't take hand config file, it uses Manus directly
+        self.teleoperator = VuerTeleop()
 
     def _step_loop(self):
         """Thread that repeatedly calls teleoperator.step() and updates shared state."""
         while not self.kill_event.is_set():
             # logger.debug("Teleoperator: starting to step")
-            head_rmat, left_pose, right_pose, left_qpos, right_qpos = (
+            # vr_pico returns 8 values, but we only use the first 5 for worker
+            head_rmat, left_pose, right_pose, left_qpos, right_qpos, waist_vx, waist_vz, foot_yaw = (
                 self.teleoperator.step(full_head=True)
             )
             # logger.debug("Teleoperator: finished stepping")
@@ -82,10 +317,8 @@ class TeleoperatorProcess:
 
     def run(self):
         # logger.info(f"Teleoperator process started with PID {os.getpid()}")
-        # Start IR processing and teleoperator stepping in separate threads
-        ir_thread = threading.Thread(target=self._ir_loop, daemon=True)
+        # Start teleoperator stepping in separate thread
         step_thread = threading.Thread(target=self._step_loop, daemon=True)
-        ir_thread.start()
         step_thread.start()
 
         try:
@@ -96,10 +329,8 @@ class TeleoperatorProcess:
         finally:
             logger.info("Teleoperator process shutting down")
             self.kill_event.set()
-            ir_thread.join()
             step_thread.join()
             self.teleoperator.shutdown()
-            self.img_shm.close()
             logger.info("Teleoperator process exited")
 
 
@@ -122,14 +353,7 @@ class RobotDataWorker:
         self.teleop_shm_array = teleop_shm_array
         self.depth_kill_event = Event()
         self.teleop_kill_event = Event()
-
-        height, width = 720, 1280  # Match the dimensions expected by teleoperator
-        self.img_shm = shared_memory.SharedMemory(
-            create=True, size=height * width * 3 * np.uint8().itemsize
-        )
-        self.img_array = np.ndarray(
-            (height, width, 3), dtype=np.uint8, buffer=self.img_shm.buf
-        )
+        self.pico_kill_event = Event()
 
         self.depth_queue = Queue()
         self.async_image_writer = AsyncImageWriter()
@@ -139,14 +363,15 @@ class RobotDataWorker:
             args=(self.depth_queue, self.depth_kill_event),
         )
 
-        self.ir_data_queue = Queue()
+        # PICO RGB streaming queue (maxsize=1 for non-blocking latest frame only)
+        self.pico_queue = Queue(maxsize=1)
+
+        # Start teleoperator process (PICO tracker + Manus data collection)
         self.teleop_proc = Process(
             target=self._run_teleoperator_process,
             args=(
                 self.teleop_shm_array,
-                self.img_shm.name,
                 self.teleop_kill_event,
-                self.ir_data_queue,
             ),
         )
         self.teleop_proc.start()
@@ -154,18 +379,33 @@ class RobotDataWorker:
             f"Worker started teleoperator process with PID {self.teleop_proc.pid}"
         )
 
+        # Start PICO RGB streaming thread
+        self.pico_thread = threading.Thread(
+            target=self._pico_stream_worker,
+            args=(self.pico_queue, self.pico_kill_event),
+            daemon=True
+        )
+        self.pico_thread.start()
+        logger.info("Worker started PICO RGB streaming thread")
+
         # resetable vars
         self.frame_idx = 0
         self.last_robot_data = None
         self.robot_data_writer = None
 
-    def _run_teleoperator_process(
-        self, teleop_shm_array, img_shm_name, kill_event, ir_data_queue
-    ):
-        teleop_process = TeleoperatorProcess(
-            teleop_shm_array, img_shm_name, kill_event, ir_data_queue
-        )
+    def _run_teleoperator_process(self, teleop_shm_array, kill_event):
+        teleop_process = TeleoperatorProcess(teleop_shm_array, kill_event)
         teleop_process.run()
+
+    def _pico_stream_worker(self, pico_queue, kill_event):
+        """Worker thread for PICO RGB streaming via GStreamer."""
+        try:
+            pico_bridge = PicoBridge(pico_queue)
+            pico_bridge.run()
+        except Exception as e:
+            logger.error(f"PICO stream worker encountered an error: {e}")
+        finally:
+            logger.info("PICO stream worker exited")
 
     def depth_writer_process(self, depth_queue, kill_event):
         while not kill_event.is_set():
@@ -355,25 +595,40 @@ class RobotDataWorker:
         self.depth_proc.start()
         try:
             while not self.end_event.is_set():
+                # Preview mode: Stream RGB to PICO without recording
                 logger.info(
-                    "Worker: waiting for new session start (session_start_event)."
+                    "Worker: entering preview mode - streaming to PICO without recording."
                 )
-                self.session_start_event.wait()
-                logger.info("Worker: starting new session.")
-                self.run_session()
-                self.async_image_writer.close()
-                self.async_image_writer = AsyncImageWriter()
+                while not self.session_start_event.is_set() and not self.end_event.is_set():
+                    try:
+                        rgb_array, _, _ = self._recv_zmq_frame()
+                        self._send_rgb_to_pico(rgb_array)
+                        time.sleep(0.033)  # 30Hz preview rate
+                    except Exception as e:
+                        logger.warning(f"Worker: preview mode error: {e}")
+                        time.sleep(0.1)
+
+                # Session mode: Stream to PICO + Record data
+                if not self.end_event.is_set():
+                    logger.info("Worker: starting new session (recording enabled).")
+                    self.run_session()
+                    self.async_image_writer.close()
+                    self.async_image_writer = AsyncImageWriter()
         finally:
             self.socket.close()
             self.context.term()
 
+            # Stop PICO RGB streaming thread
+            self.pico_kill_event.set()
+            self.pico_thread.join(timeout=2)
+            logger.info("Worker: PICO streaming thread joined.")
+
+            # Stop teleoperator process (PICO tracker + Manus data)
             self.teleop_kill_event.set()
             self.teleop_proc.join()
             logger.info("Worker: teleoperator process joined.")
-            self.img_shm.close()
-            self.img_shm.unlink()
 
-            # self.teleoperator.shutdown()
+            # Stop depth writer process
             self.depth_kill_event.set()
             self.depth_proc.join()
             logger.info("Worker: exited")
@@ -412,8 +667,15 @@ class RobotDataWorker:
         self.last_robot_data = robot_data
         self.frame_idx += 1
 
-    def _send_image_to_teleoperator(self, ir_array):
-        self.ir_data_queue.put(ir_array)
+    def _send_rgb_to_pico(self, rgb_array):
+        """Send RGB frame to PICO streaming thread (non-blocking)."""
+        try:
+            # Use put_nowait to avoid blocking main loop
+            # If queue is full, old frame is dropped automatically (maxsize=1)
+            self.pico_queue.put_nowait(rgb_array.copy())
+        except queue.Full:
+            # Queue full, drop this frame to maintain real-time streaming
+            pass
 
     def _session_init(self):
         if "dirname" not in self.shared_data:
@@ -427,7 +689,8 @@ class RobotDataWorker:
         logger.debug("request frame")
         rgb_array, ir_array, depth_array = self._recv_zmq_frame()
         logger.debug("got frame")
-        self._send_image_to_teleoperator(ir_array)
+        # Send RGB to PICO VR headset for real-time display
+        self._send_rgb_to_pico(rgb_array)
         time_curr = time.time()
 
         # logger.debug(f"Worker: got image")

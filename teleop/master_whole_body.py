@@ -20,6 +20,8 @@ from utils.logger import logger
 from writers import IKDataWriter
 from robot_control.compute_tau import GetTauer
 
+from scipy.spatial.transform import Rotation
+
 current_dir = os.path.dirname(os.path.abspath(__file__))
 parent_dir = os.path.dirname(current_dir)
 sys.path.append(parent_dir)
@@ -484,10 +486,10 @@ class RobotTaskmaster:
         self.odom_pos = odomstate["position"]
         self.odom_vel = odomstate["velocity"]
 
-        self.torso_height = self.odom_pos[2]
-        self.torso_roll = self.rpy[0]
-        self.torso_pitch = self.rpy[1]
-        self.torso_yaw = self.rpy[2]
+        # self.torso_height = self.odom_pos[2]
+        # self.torso_roll = self.rpy[0]
+        # self.torso_pitch = self.rpy[1]
+        # self.torso_yaw = self.rpy[2]
 
 
         # var_imu = dir(imustate)
@@ -636,9 +638,20 @@ class RobotTaskmaster:
         last_pd_target = None
         logger.debug("Master: waiting for kill event")
         # self.arm_ctrl.set_weight_to_1()
+        self.reset_yaw_offset = False
+        self.target_yaw = 0.0  
+        self.dyaw = 0.0 
+        self.vx = 0.0 
+        self.vy = 0.0
+        self.vyaw = 0.0
+        
+        is_first_frame = True
         while not self.episode_kill_event.is_set():
             start_time = time.time()
             logger.debug("Master: looping")
+            if is_first_frame:
+                self.reset_yaw_offset = True
+                is_first_frame = False
             current_lr_arm_q, current_lr_arm_dq = self.get_robot_data()
             motor_time = (
                 time.time()
@@ -657,8 +670,22 @@ class RobotTaskmaster:
             current_h = self.torso_height
             current_rpy = np.array([self.torso_roll, self.torso_pitch, self.torso_yaw], dtype=np.float64)
 
-            new_h, new_rpy = self.body_ik.solve_lower_ik(
-                self.motorstate, self.odom_pos, self.quat, left_pose, right_pose, head_rmat, current_h, current_rpy
+            # new_h, new_rpy = self.body_ik.solve_lower_ik(
+            #     self.motorstate, self.odom_pos, self.quat, left_pose, right_pose, head_rmat, current_h, current_rpy
+            # )
+
+            continuous_rot = Rotation.from_euler('xyz', [current_rpy[0], current_rpy[1], current_rpy[2]])
+            continuous_quat_xyzw = continuous_rot.as_quat()  # [x, y, z, w]
+            continuous_quat_wxyz = np.array([
+                continuous_quat_xyzw[3],  # w
+                continuous_quat_xyzw[0],  # x
+                continuous_quat_xyzw[1],  # y
+                continuous_quat_xyzw[2]   # z
+            ])
+
+            new_h, new_rpy, _ = self.body_ik.solve_lower_ik(
+                self.motorstate, self.odom_pos, continuous_quat_wxyz,
+                left_pose, right_pose, head_rmat, current_h, current_rpy
             )
 
             self.torso_height = new_h

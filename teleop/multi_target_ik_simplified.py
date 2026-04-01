@@ -7,6 +7,7 @@ import pinocchio as pin
 from pink import solve_ik as pink_solve_ik
 from pink.limits import VelocityLimit
 from pink.tasks.task import Task
+from scipy.spatial.transform import Rotation as R
 
 from datetime import datetime
 import os, sys, atexit
@@ -445,7 +446,33 @@ class PinkIKSolver:
             print("[IK:init] reg_h=", self.reg_h, "reg_rpy=", self.reg_rpy, "dt=", self.dt)
 
         self._solve_call_count = 0
-        
+    
+    def reset_torso_to_target(self, q: np.ndarray, target_rpy: np.ndarray = None) -> np.ndarray:
+        """
+        q: 当前的配置向量
+        target_rpy: [yaw, pitch, roll] 的目标值，默认全 0
+        """
+        q_new = q.copy()
+        if target_rpy is None:
+            target_rpy = np.zeros(3)
+
+        # 映射关系：虚拟关节名 -> target_rpy 的索引
+        mapping = {
+            self.jname_ik_yaw: target_rpy[0],
+            self.jname_ik_pitch: target_rpy[1],
+            self.jname_ik_roll: target_rpy[2]
+        }
+
+        for jn, val in mapping.items():
+            jid = self.model.getJointId(jn)
+            if 0 < jid < len(self.model.joints):
+                iq = int(self.model.joints[jid].idx_q)
+                q_new[iq] = val
+                
+        self.q_prev = q_new.copy()
+        return q_new
+
+
 
     def solve(self, q_init: np.ndarray, targets: dict,
             substeps: int = 8,

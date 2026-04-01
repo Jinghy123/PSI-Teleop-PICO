@@ -9,7 +9,8 @@ from pathlib import Path
 import numpy as np
 
 from constants import *
-from master_whole_body import RobotTaskmaster
+# from master_whole_body import RobotTaskmaster
+from master_whole_body_pico import RobotTaskmaster
 # from master import RobotTaskmaster
 from progress import ProgressTracker
 from utils.logger import logger

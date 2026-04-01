@@ -25,7 +25,12 @@ import torch
 
 import time
 
-from vr import VuerTeleop
+# from vr import VuerTeleop
+from vr_pico import VuerTeleop
+
+import matplotlib.pyplot as plt
+from mpl_toolkits.mplot3d import Axes3D
+
 import os
 import sys
 
@@ -43,6 +48,10 @@ current_dir = os.path.dirname(os.path.abspath(__file__))
 parent_dir = os.path.dirname(current_dir)
 sys.path.append(parent_dir)
 
+# 禁用 Pink IK / Pinocchio 库的关节限位 WARNING（后处理会修正这些值）
+import logging
+logging.getLogger().setLevel(logging.ERROR)  # 只显示 ERROR 及以上级别，忽略 WARNING
+print("[INFO] Disabled joint limit warnings from Pink IK library")
 
 
 def quatToEuler(quat):
@@ -126,7 +135,8 @@ class HumanoidEnv:
     def __init__(self, policy_jit, robot_type="g1", device="cuda"):
         self.robot_type = robot_type
         self.device = device
-        self.teleoperator = VuerTeleop("inspire_hand.yml", None)
+        # self.teleoperator = VuerTeleop("inspire_hand.yml", None)
+        self.teleoperator = VuerTeleop()
 
         self.arm_ik = G1_29_ArmIK(Visualization=False)
 
@@ -282,20 +292,39 @@ class HumanoidEnv:
         self.torso_yaw = 0
 
 
+        # 是否正在全身旋转（冻结torso）
+        self.is_body_rotating = False
 
+        # 冻结的torso状态（旋转时使用）
+        self.frozen_torso_height = 0.75
+        self.frozen_torso_roll = 0.0
+        self.frozen_torso_pitch = 0.0
+        self.frozen_torso_yaw = 0.0
 
-        # print("qpos dimension (nq):", self.model.nq)      # 总的自由度数量
-        # print("qvel dimension (nv):", self.model.nv)      # 对应速度
-        # print("ctrl dimension (nu):", self.model.nu)      # 可控输入
-        # for j in range(self.model.njnt):
-        #     name = mujoco.mj_id2name(self.model, mujoco.mjtObj.mjOBJ_JOINT, j)
-        #     print(f"joint {j}: name={name}, qpos_addr={self.model.jnt_qposadr[j]}")
+        # PICO 速度和 yaw 阈值
+        self.velocity_threshold = 0.4  # 速度需要大于此值才让机器人走
+        self.fixed_velocity = 0.5      # 给机器人的固定速度
 
-        # print("Length of data.qpos:", len(self.data.qpos))
-        # print("Length of data.qvel:", len(self.data.qvel))
-        # print("Length of data.ctrl:", len(self.data.ctrl))
+        # 当前的 target_yaw（度数），用于判断是否需要更新
+        self.current_target_yaw_deg = None  # 初始化为 None，按 T 后第一帧设为当前 foot_yaw
+        self.teleop_initialized = False  # 标记是否已初始化 teleop
 
+        # PICO 状态缓存（用于 stand_flag 判断）
+        self.pico_is_walking = False  # 是否在走路
+        self.prev_is_walking = False  # 上一帧是否在走路（用于检测行走结束）
+        self.initial_foot_yaw = 0.0  # 初始 foot_yaw（用于计算相对值）
+        self.current_dyaw_rad = 0.0  # 机器人当前yaw和目标yaw的差值（弧度）
+        self.is_rotating = False  # 机器人是否正在转动（dyaw > 1度）
+        self.prev_is_rotating = False  # 上一帧是否在转动（用于检测机器人停止）
 
+        # 保存上一帧IK的解，用作下一次IK的初值（避免解的跳变）
+        self.prev_ik_q = None
+
+        # Torso RPY offset：第一帧IK解出的roll/pitch/yaw，后续所有RPY都减去这些offset
+        self.torso_roll_offset = 0.0
+        self.torso_pitch_offset = 0.0
+        self.torso_yaw_offset = 0.0
+        self.need_set_rpy_offset = False  # 标记是否需要在下次IK后设置offset
 
     def extract_data(self):
         self.dof_pos = self.data.qpos.astype(np.float32)[-self.num_dofs:]
@@ -309,7 +338,13 @@ class HumanoidEnv:
 
         self.target_yaw = self.viewer.commands[1]
         dyaw = rpy[2] - self.target_yaw
-        dyaw = np.remainder(dyaw + np.pi, 2 * np.pi) - np.pi
+
+        # 更好的角度归一化方法
+        dyaw = (dyaw + np.pi) % (2 * np.pi) - np.pi
+
+        # 存储 dyaw 用于 standing_flag 判断
+        self.current_dyaw_rad = dyaw
+
         if self._in_place_stand_flag:
             dyaw = 0.0
 
@@ -362,11 +397,27 @@ class HumanoidEnv:
         obs_demo[:self._n_demo_dof] = obs_dof_pos[15:]
         obs_demo[self._n_demo_dof] = self.viewer.commands[0]
         obs_demo[self._n_demo_dof+1] = self.viewer.commands[2]
-        self._in_place_stand_flag = (np.abs(self.viewer.commands[0]) < 0.1) and (np.abs(self.viewer.commands[1]) < 0.1) and (np.abs(self.viewer.commands[2]) < 0.1)
-        # obs_demo[self._n_demo_dof+3] = self.viewer.commands[4]
-        # obs_demo[self._n_demo_dof+4] = self.viewer.commands[5]
-        # obs_demo[self._n_demo_dof+5] = self.viewer.commands[6]
-        # obs_demo[self._n_demo_dof+6:self._n_demo_dof+9] = 0.75 + self.viewer.commands[3]
+        # 基于 dyaw 判断机器人是否需要转动（状态机避免抖动）
+        dyaw_deg = np.rad2deg(abs(self.current_dyaw_rad))
+
+        # 状态机：开始转动阈值20°（去噪），停止转动阈值1°（转到位）
+        start_rotation_threshold = 20.0  # 开始转动的阈值
+        stop_rotation_threshold = 1.0    # 停止转动的阈值（机器人转到和人一样才停）
+
+        # 保存上一帧状态，用于检测机器人停止转动的时刻
+        self.prev_is_rotating = self.is_rotating
+
+        if not self.is_rotating:
+            # 当前不在转动，检查是否需要开始转动
+            if dyaw_deg > start_rotation_threshold:
+                self.is_rotating = True
+        else:
+            # 当前正在转动，检查是否可以停止（机器人转到位了）
+            if dyaw_deg < stop_rotation_threshold:
+                self.is_rotating = False
+
+        # standing_flag = 不在走路 且 不在转动（机器人转到位了）
+        self._in_place_stand_flag = (not self.pico_is_walking) and (not self.is_rotating)
         obs_demo[self._n_demo_dof+3] = self.torso_yaw
         obs_demo[self._n_demo_dof+4] = self.torso_pitch
         obs_demo[self._n_demo_dof+5] = self.torso_roll
@@ -383,7 +434,7 @@ class HumanoidEnv:
         joint_count = 0
         base_xyz=self.data.xpos[self.body_pelvis_id]
         base_quat_wxyz=self.data.xquat[self.body_pelvis_id]
-        
+
         for j in range(self.model.njnt):
             jn = mujoco.mj_id2name(self.model, mujoco.mjtObj.mjOBJ_JOINT, j)
             if jn is None:
@@ -399,10 +450,7 @@ class HumanoidEnv:
             else:
                 name_to_pos[jn] = float(qpos_backup[qadr])
             joint_count += 1
-        
-        print("name to pos:", name_to_pos)
-        print("base xyz:", self.data.xpos[self.body_pelvis_id])
-        print("base quat wxyz", self.data.xquat[self.body_pelvis_id])
+
 
         self.q_pin_init = self.ik.assemble_q(
             name_to_pos,
@@ -418,12 +466,7 @@ class HumanoidEnv:
             self.extract_data()
             
             if i % self.sim_decimation == 0:
-                infer_start_time = time.time()
-
                 obs = self.get_observation()
-                # print("rpy:", self.torso_roll, self.torso_pitch, self.torso_yaw)
-                # print("height:", self.torso_height)
-                
                 obs_tensor = torch.from_numpy(obs).float().unsqueeze(0).to(self.device)
                 
                 with torch.no_grad():
@@ -434,99 +477,218 @@ class HumanoidEnv:
                 self.last_action = np.concatenate([raw_action.copy(), (self.dof_pos - self.default_dof_pos)[15:] / self.action_scale])
                 scaled_actions = raw_action * self.action_scale
 
-                infer_end_time = time.time()
-
-                # print("amo policy inference time:", infer_end_time - infer_start_time)
-                
                 if i % 100 == 0 and i > 0 and self.viewer.commands[7]:
+                    # ===== 测量完整 teleop loop 延迟 =====
+                    teleop_loop_start = time.time()
+
                     self.arm_blend = 0
                     self.prev_arm_action = self.dof_pos[15:].copy()
-                    # self.arm_action = np.random.uniform(0, 1, 14) * (self.arm_dof_upper_range - self.arm_dof_lower_range) + self.arm_dof_lower_range
 
-                    teleop_start_time = time.time()
-                    head_rmat, left_pose, right_pose, left_qpos, right_qpos = (
+                    # ===== 测量 PICO 接收数据延迟 =====
+                    pico_start = time.time()
+                    head_rmat, left_pose, right_pose, left_qpos, right_qpos, waist_vx, waist_vz, foot_yaw = (
                         self.teleoperator.step(full_head=True)
                     )
-                    teleop_end_time = time.time()
-                    # print("Receive teleop data takes:", teleop_end_time - teleop_start_time)
+                    pico_latency = (time.time() - pico_start) * 1000
+                    print(f"[TIMING] PICO data receive: {pico_latency:.2f}ms")
 
+                    # ===== 处理 PICO 速度和 yaw 数据 =====
+                    # 第一次按 T 时，初始化参考值
+                    if not self.teleop_initialized:
+                        self.initial_foot_yaw = foot_yaw  # 保存初始绝对值
+                        self.current_target_yaw_deg = 0.0  # 相对值初始化为 0
+                        # 初始化 torso RPY 为当前状态
+                        self.torso_height = 0.75
+                        self.torso_roll = 0.0
+                        self.torso_pitch = 0.0
+                        self.torso_yaw = 0.0
+                        # 更新冻结值
+                        self.frozen_torso_height = 0.75
+                        self.frozen_torso_roll = 0.0
+                        self.frozen_torso_pitch = 0.0
+                        self.frozen_torso_yaw = 0.0
+                        # 重置IK初值（下一帧将使用当前机器人状态）
+                        self.prev_ik_q = None
+                        # 标记需要在第一次IK后设置RPY offset
+                        self.need_set_rpy_offset = True
+                        self.teleop_initialized = True
+                        # print(f"\n[Teleop Initialized] Initial foot_yaw: {foot_yaw:.2f}°, torso reset")
+
+                    # 处理前后速度 (vz 控制前后)
+                    if abs(waist_vz) > self.velocity_threshold:
+                        cmd_vx = -self.fixed_velocity if waist_vz > 0 else self.fixed_velocity  # 反向
+                    else:
+                        cmd_vx = 0.0
+
+                    # 处理左右速度 (vx 控制左右)
+                    if abs(waist_vx) > self.velocity_threshold:
+                        cmd_vy = self.fixed_velocity if waist_vx > 0 else -self.fixed_velocity
+                    else:
+                        cmd_vy = 0.0
+
+                    # 判断是否在走路（速度是否超过阈值）
+                    is_walking = (abs(waist_vx) > self.velocity_threshold) or (abs(waist_vz) > self.velocity_threshold)
+
+                    # 检测行走结束（从走路变为不走路）
+                    walking_just_stopped = self.prev_is_walking and (not is_walking)
+                    if walking_just_stopped:
+                        # 行走结束：reset initial_foot_yaw，消除行走时脚部扰动的影响
+                        self.initial_foot_yaw = foot_yaw
+                        # print(f"\n[Walking Stopped] Reset initial_foot_yaw to {foot_yaw:.2f}°")
+
+                    # 计算相对 yaw（相对于初始位置，不归一化以支持360度旋转）
+                    relative_foot_yaw = foot_yaw - self.initial_foot_yaw
+
+                    # 只有在不走路时才更新 target_yaw（走路时保持target_yaw不变，避免脚的扰动）
+                    if not is_walking:
+                        self.current_target_yaw_deg = -relative_foot_yaw  # 取反以匹配机器人坐标系
+
+                    # 更新上一帧行走状态
+                    self.prev_is_walking = is_walking
+                    # 缓存状态用于 stand_flag 判断
+                    self.pico_is_walking = is_walking
+
+                    # 将当前 target_yaw 转换为弧度作为命令
+                    cmd_yaw = np.deg2rad(self.current_target_yaw_deg)
+
+                    # 更新 viewer.commands（覆盖键盘输入）
+                    self.viewer.commands[0] = cmd_vx  # 前后
+                    self.viewer.commands[2] = cmd_vy  # 左右
+                    self.viewer.commands[1] = cmd_yaw  # yaw
+
+                    # 使用VR目标位置
                     targets = {
-                        "head":  (head_rmat[:3, 3], head_rmat[:3, :3]), 
+                        "head":  (head_rmat[:3, 3], head_rmat[:3, :3]),
                         "left":  (left_pose[:3, 3],  left_pose[:3, :3]),
                         "right": (right_pose[:3, 3], right_pose[:3, :3]),
                     }
 
-                    
-                    # targets["head"] = (np.array([0.2, 0. , 0.8]), np.array([[1., 0., 0.],[0., 1., 0.],[0., 0., 1.]]))
-                    # targets["left"] = (np.array([0.35, 0.5 , 0.05]), np.array([[ 1.,  0.,  0.], [ 0.,  0., -1.], [ 0.,  1.,  0.]]))
-                    # targets["right"] = (np.array([ 0.35, -0.5 ,  0.05]), np.array([[ 1.,  0.,  0.], [ 0.,  0.,  1.], [ 0., -1.,  0.]]))
+                    # ===== 检测是否需要开始旋转（基于relative_foot_yaw的绝对值）=====
+                    # 逻辑：
+                    # 1. 当abs(relative_foot_yaw) > 20度时，开始旋转并冻结torso
+                    # 2. 机器人转动过程中，torso保持冻结
+                    # 3. 当机器人转到位（is_rotating变False，dyaw < 1度）时，解冻torso并reset initial_foot_yaw
 
-                    # if not hasattr(self, "q_pin_init"):
-                    #     print("First time initializing q_pin_init!")
-                    #     q_pin_init = np.array([
-                    #         0.64063, -0.69315,  0.07292, -0.11496,  1.38011, -0.68025, -0.13596,
-                    #     -0.71683, -0.10068,  0.08947,  1.37398, -0.64796,  0.13616,  0.06519,
-                    #     -0.02421,  0.12875, -0.00016, -0.01162, -0.0013,  -0.55871,  0.82500,
-                    #     -0.62604,  1.36816,  0.52615, -0.35591,  0.36795,  0.0,      0.0,
-                    #         0.0,      0.0,      0.0,      0.0,      0.0,     -0.55937, -0.82124,
-                    #         0.62829,  1.36741, -0.52722, -0.35737, -0.36838,  0.0,      0.0,
-                    #         0.0,      0.0,      0.0,      0.0,      0.0
-                    #     ])
-                    #     self.q_pin_init = np.array(q_pin_init, dtype=np.float64)
-                    
-                    # else:
-                    self.get_q_pin_init()
-                    # print("q_pin_init:", self.q_pin_init)
+                    # 检测是否应该开始旋转（人转了>20度）
+                    should_start_rotating = abs(relative_foot_yaw) > 20.0 and not self.is_body_rotating
 
-                    # q_pin_init = [0.52987, -0.98655, 0.07577, -0.15262, 1.84468, -0.87267, -0.17969, -0.99811, -0.11897, 0.1196, 1.85869, -0.87267, 0.15427, 0.02356, -0.0634, 0.15363, 0.02781, 0.01983, 0.0077, -0.56157, 0.81635, -0.52789,
-                    #             1.37862, 0.70637, -0.37979, 0.39344, 0., 0., 0., 0., 0., 0., 0., -0.56313, -0.80818, 0.52712, 1.3768, -0.70846, -0.38245, -0.3935, 0., 0., 0., 0.,
-                    #             0., 0., 0.]
+                    if should_start_rotating:
+                        # 刚开始旋转：冻结当前torso状态
+                        self.is_body_rotating = True
+                        self.frozen_torso_height = self.torso_height
+                        self.frozen_torso_roll = self.torso_roll
+                        self.frozen_torso_pitch = self.torso_pitch
+                        self.frozen_torso_yaw = self.torso_yaw
+                        # print(f"\n[Rotation Started] relative_foot_yaw={relative_foot_yaw:.1f}°, freezing torso_yaw={np.rad2deg(self.frozen_torso_yaw):.1f}°")
 
-                    init_end_time = time.time()
-                    # print("self.q_pin_init takes:", init_end_time - teleop_end_time)
+                    # ===== IK求解：使用上一帧的解作为初值，保证连续性 =====
+                    if self.prev_ik_q is None:
+                        # 第一帧：使用当前机器人状态作为初值
+                        self.get_q_pin_init()
+                        q_start = self.q_pin_init
+                        ik_init_source = "robot_state"
+                    else:
+                        # 后续帧：使用上一帧IK的解作为初值
+                        q_start = self.prev_ik_q
+                        ik_init_source = "prev_ik"
 
-                    
+                    h0_cmd = self.torso_height
+                    rpy0_cmd = np.array([
+                        self.torso_roll,
+                        self.torso_pitch,
+                        self.torso_yaw
+                    ])
 
-                    h0_cmd = float(self.torso_height)
-                    yaw0_cmd = float(self.torso_yaw)
-                    pitch0_cmd = float(self.torso_pitch)
-                    roll0_cmd = float(self.torso_roll)
-                    rpy0_cmd = np.array([yaw0_cmd, pitch0_cmd, roll0_cmd], dtype=np.float64)
-
-                    
                     qpos_new, h_new, rpy_new = self.ik.solve(
-                        self.q_pin_init,
-                        {"left": targets["left"], "right": targets["right"], "head": targets["head"]},
+                        q_start,
+                        targets,
                         substeps=8,
-                        h0=h0_cmd, rpy0=rpy0_cmd,
+                        h0=h0_cmd,
+                        rpy0=rpy0_cmd,
                     )
 
+                    # 保存本帧IK的解，供下一帧使用
+                    self.prev_ik_q = qpos_new.copy()
+
+                    # ===== 后处理：计算torso相对于身体的yaw =====
+                    # IK解出的torso RPY（世界坐标系）
+                    ik_roll_rad = rpy_new[0]
+                    ik_pitch_rad = rpy_new[1]
+                    ik_yaw_rad = rpy_new[2]
+
+                    # 第一帧：保存IK解出的RPY作为offset
+                    if self.need_set_rpy_offset:
+                        self.torso_roll_offset = ik_roll_rad
+                        self.torso_pitch_offset = ik_pitch_rad
+                        self.torso_yaw_offset = ik_yaw_rad
+                        self.need_set_rpy_offset = False
+                        # print(f"\n[First Frame] Setting torso_rpy_offset = R:{np.rad2deg(self.torso_roll_offset):.2f}° P:{np.rad2deg(self.torso_pitch_offset):.2f}° Y:{np.rad2deg(self.torso_yaw_offset):.2f}°")
+
+                    # 所有帧（包括第一帧）：减去offset，让第一帧的RPY都为0
+                    ik_roll_relative = ik_roll_rad - self.torso_roll_offset
+                    ik_pitch_relative = ik_pitch_rad - self.torso_pitch_offset
+                    ik_yaw_relative = ik_yaw_rad - self.torso_yaw_offset
+
+                    # 将人转动的角度（relative_foot_yaw）转换为弧度
+                    foot_yaw_delta_rad = np.deg2rad(relative_foot_yaw)
+
+                    # 计算torso相对于身体的yaw：(IK解 - offset) + 人转动的角度
+                    torso_yaw_corrected_rad = ik_yaw_relative + foot_yaw_delta_rad
+
+                    # 归一化到[-π, π]
+                    torso_yaw_corrected = (torso_yaw_corrected_rad + np.pi) % (2 * np.pi) - np.pi
+
+                    # # ===== 详细Debug输出 =====
+                    # # 计算dyaw用于显示
+                    # rpy_temp = quatToEuler(self.quat)
+                    # dyaw_temp = np.rad2deg(abs(rpy_temp[2] - np.deg2rad(self.current_target_yaw_deg)))
+                    # if dyaw_temp > 180:
+                    #     dyaw_temp = 360 - dyaw_temp
+
+                    # print(f"\n{'='*80}")
+                    # print(f"[ANGLE DEBUG] IK初值来源: {ik_init_source}")
+                    # print(f"  foot_yaw={foot_yaw:.2f}° initial={self.initial_foot_yaw:.2f}° relative={relative_foot_yaw:.2f}°")
+                    # print(f"  机器人状态: dyaw={dyaw_temp:.2f}° prev_rotating={self.prev_is_rotating} is_rotating={self.is_rotating}")
+                    # print(f"  IK解出的yaw: {np.rad2deg(ik_yaw_rad):.2f}° ({ik_yaw_rad:.3f}rad)")
+                    # print(f"  torso_yaw计算: ik({ik_yaw_rad:.3f}) + delta({foot_yaw_delta_rad:.3f}) = {torso_yaw_corrected_rad:.3f}rad ({np.rad2deg(torso_yaw_corrected_rad):.2f}°)")
+                    # print(f"  torso_yaw归一化后: {torso_yaw_corrected:.3f}rad ({np.rad2deg(torso_yaw_corrected):.2f}°)")
+                    # print(f"{'='*80}")
+
+                    # 旋转处理
+                    if self.is_body_rotating:
+                        # 旋转中：使用冻结的torso_yaw，保持上半身相对下半身姿态不变
+                        torso_yaw_final = self.frozen_torso_yaw
+                        rotation_tag = "[ROTATING]"
+                    else:
+                        # 非旋转：使用校正后的yaw
+                        torso_yaw_final = torso_yaw_corrected
+                        rotation_tag = "[NORMAL]"
+
+                    # 检测机器人是否转到位了（dyaw < 1度）
+                    # is_rotating状态在get_observation()中已经更新
+                    # 如果机器人转到位，解冻torso并reset initial_foot_yaw
+                    if self.is_body_rotating and (not self.is_rotating):
+                        # 机器人已经转到位（dyaw < 1度），解冻torso
+                        self.is_body_rotating = False
+                        # Reset initial_foot_yaw，让下一帧torso_yaw_corrected = frozen_torso_yaw（避免跳变）
+                        frozen_yaw_normalized = (self.frozen_torso_yaw + np.pi) % (2 * np.pi) - np.pi
+                        self.initial_foot_yaw = foot_yaw + np.rad2deg(ik_yaw_rad) - np.rad2deg(frozen_yaw_normalized)
+                        # print(f"\n[Robot Reached Target] dyaw < 1°, unfreezing torso, adjusted initial_foot_yaw to {self.initial_foot_yaw:.1f}°")
+
+                    # # 状态输出
+                    # print(f"  {rotation_tag} final_torso_yaw={np.rad2deg(torso_yaw_final):.2f}° frozen={np.rad2deg(self.frozen_torso_yaw):.2f}°")
+
+                    # 更新torso状态为最终结果（使用减去offset后的相对值）
                     self.torso_height = h_new
-                    self.torso_roll = rpy_new[0]
-                    self.torso_pitch = rpy_new[1]
-                    self.torso_yaw = rpy_new[2]
+                    self.torso_roll = ik_roll_relative  # 使用减去offset后的值
+                    self.torso_pitch = ik_pitch_relative  # 使用减去offset后的值
+                    self.torso_yaw = torso_yaw_final  # 旋转中用冻结值，非旋转用校正值（已经是相对值）
 
-                    print(f"\nh_new: {h_new}")
-                    
-                    idxs = [19,20,21,22,23,24,25,33,34,35,36,37,38,39]
-                    sol_q = qpos_new[idxs]
-                    # print("sol_q after multi-ik:", sol_q)
-
-                    end_time = time.time()
-
-                    print("multi-target ik takes:", end_time - init_end_time)
-
-
-                    ik_start_time = time.time()
+                    # 使用原始arm IK求解手臂关节角
                     current_lr_arm_q = self.dof_pos[15:]
                     sol_q, tau_ff = self.arm_ik.solve_ik(
                         left_pose, right_pose, current_lr_arm_q, None
                     )
-                    ik_end_time = time.time()
-
-                    # print("original ik takes:", ik_end_time - ik_start_time)
-                    print("sol_q after original ik:", sol_q)
-
 
                     self.arm_action = sol_q
                     self.toggle_arm = True
@@ -540,6 +702,9 @@ class HumanoidEnv:
                     if motion_scale > 1.0:
                         self.arm_action = current_q + delta_q / motion_scale
 
+                    # ===== 测量完整 teleop loop 延迟（结束）=====
+                    teleop_loop_latency = (time.time() - teleop_loop_start) * 1000
+                    print(f"[TIMING] Full teleop loop: {teleop_loop_latency:.2f}ms\n")
 
                 elif not self.viewer.commands[7]:
                     if self.toggle_arm:
@@ -547,6 +712,13 @@ class HumanoidEnv:
                         self.arm_blend = 0
                         self.prev_arm_action = self.dof_pos[15:].copy()
                         self.arm_action = self.default_dof_pos[15:]
+                        # 重置 teleop 初始化标志和yaw offset，下次按 T 时重新初始化
+                        self.teleop_initialized = False
+                        self.torso_roll_offset = 0.0
+                        self.torso_pitch_offset = 0.0
+                        self.torso_yaw_offset = 0.0
+                        self.need_set_rpy_offset = False
+                        # print("\n[Teleop Disabled] Resetting teleop_initialized flag and torso_rpy_offset")
                 pd_target = np.concatenate([scaled_actions, np.zeros(14)]) + self.default_dof_pos
 
 
@@ -572,8 +744,9 @@ class HumanoidEnv:
             self.data.ctrl = torque
             
             mujoco.mj_step(self.model, self.data)
-        
+
         self.viewer.close()
+        # Note: PICO SDK cleanup is handled in the finally block
 
 if __name__ == "__main__":
 
@@ -582,11 +755,19 @@ if __name__ == "__main__":
     # device = "cpu"
 
     policy_pth = 'amo_jit.pt'
-    
+
     policy_jit = torch.jit.load(policy_pth, map_location=device)
-    
+
     env = HumanoidEnv(policy_jit=policy_jit, robot_type=robot, device=device)
-    
-    env.run()
+
+    try:
+        env.run()
+    except KeyboardInterrupt:
+        print("\n[Ctrl+C] Shutting down gracefully...")
+    finally:
+        # 确保 PICO SDK 被正确关闭
+        if hasattr(env, 'teleoperator'):
+            env.teleoperator.shutdown()
+            print("[CLEANUP] PICO SDK closed successfully")
         
         
